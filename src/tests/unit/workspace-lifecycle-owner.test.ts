@@ -317,4 +317,41 @@ describe('workspace lifecycle ownership', () => {
     await deleting;
     release = reserveSwitch('ide');
   });
+
+  it('refreshes/prepares the workspace account and applies its isolated identity before writing credentials', async () => {
+    const preparedAccount = {
+      id: 'account-a',
+      email: 'a@example.invalid',
+      name: 'Account A',
+      token: { access_token: 'fresh-access-token', refresh_token: 'refresh-1', expiry_timestamp: 9999999999 },
+      device_profile: {
+        machineId: 'auth0|user_0123456789abcdef0123456789abcdef',
+        macMachineId: '01234567-89ab-4def-8123-456789abcdef',
+        devDeviceId: '11111111-2222-4333-8444-555555555555',
+        sqmId: '{11111111-2222-4333-8444-555555555555}',
+      },
+    };
+    const prepareWorkspaceAccount = vi.fn(async () => preparedAccount as never);
+    const lifecycle = createWorkspaceLifecycleService({
+      profileRepo: { getProfile: vi.fn(async () => profile) },
+      cloudAccountRepo: { getAccount: state.account, getAccounts: vi.fn() },
+      prepareWorkspaceAccount,
+    });
+
+    await expect(lifecycle.launch(profile.id)).resolves.toEqual({ pid: 100 });
+    expect(prepareWorkspaceAccount).toHaveBeenCalledWith(
+      { email: 'a@example.invalid', token: {} },
+      profile.userDataDir,
+      context.pathOptions,
+    );
+    expect(state.prepareWrite).toHaveBeenCalledWith(
+      expect.objectContaining({
+        email: 'a@example.invalid',
+        token: preparedAccount.token,
+      }),
+      'ide',
+      context.pathOptions,
+      'workspace',
+    );
+  });
 });

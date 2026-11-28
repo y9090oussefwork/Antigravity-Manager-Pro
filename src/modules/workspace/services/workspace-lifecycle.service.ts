@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { logger } from '@/shared/logging/logger';
+import { writePrivateFileAtomically } from '@/shared/persistence/privateFile';
 import {
   canonicalPath,
   getProcessUserDataDir,
@@ -13,6 +14,25 @@ import {
   stopFromContext,
   type ClientAccountCredentials,
 } from '@/modules/antigravity-runtime';
+import {
+  applyDeviceProfile,
+  generateDeviceProfile,
+  isIdentityProfileApplyEnabled,
+} from '@/modules/identity-profile/public';
+import type { DeviceProfile } from '@/modules/identity-profile/types';
+import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
+import { CloudAccountDeviceBindingStore } from '@/modules/cloud-account/persistence/cloud-account-device-binding-store';
+import { captureDeviceBindingWriteGuard } from '@/modules/cloud-account/services/cloud-account-device-binding-guard';
+import {
+  CloudAccountRefreshBlockedError,
+  CloudAccountRefreshService,
+  createCloudAccountRefreshRequest,
+} from '@/modules/cloud-account/services/CloudAccountRefreshService';
+import {
+  markAccountStatusFromError,
+  mergeRefreshedToken,
+} from '@/modules/cloud-account/services/cloud-account-refresh-state.service';
+import type { CloudAccount } from '@/modules/cloud-account/types';
 import { WorkspaceProfileRepo } from '../persistence/workspace-profile-repo';
 import { defaultCloudAccountRepo } from './workspace-profile.service';
 import {
@@ -24,12 +44,141 @@ import {
   type WorkspaceProfile,
   type WorkspaceProfileStatus,
 } from '../types';
-import { getAntigravityExtensionsDir } from '@/shared/platform/paths';
+import { getAntigravityExtensionsDir, type PathResolutionOptions } from '@/shared/platform/paths';
 import { provisionWorkspaceProfileSharing } from './workspace-provisioning';
 
 export interface WorkspaceLifecycleServiceDependencies {
   profileRepo?: Pick<typeof WorkspaceProfileRepo, 'getProfile'>;
   cloudAccountRepo?: typeof defaultCloudAccountRepo;
+  prepareWorkspaceAccount?: (
+    account: CloudAccount,
+    userDataDir: string,
+    pathOptions: PathResolutionOptions,
+  ) => Promise<CloudAccount>;
+}
+
+const TOKEN_REFRESH_LEAD_SECONDS = 300;
+
+async function ensureFreshWorkspaceToken(account: CloudAccount): Promise<CloudAccount> {
+  if (!account.id || !account.token?.refresh_token?.trim()) {
+    return account;
+  }
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const expiry = account.token.expiry_timestamp ?? 0;
+  if (account.token.access_token && expiry >= nowSeconds + TOKEN_REFRESH_LEAD_SECONDS) {
+    return account;
+  }
+
+  try {
+    const refreshed = await CloudAccountRefreshService.refreshAccessToken(
+      createCloudAccountRefreshRequest(account),
+    );
+    const updatedToken = mergeRefreshedToken(account.token, refreshed, nowSeconds);
+    const expected = account.token;
+    const guard = (current: CloudAccount | null | undefined) => {
+      if (!current || current.id !== account.id) {
+        throw new Error('Account changed while refreshing token for workspace launch');
+      }
+    };
+    const updated = await CloudAccountRepo.compareAndUpdateToken(
+      account.id,
+      expected,
+      updatedToken,
+      guard,
+      true,
+    );
+    if (updated) {
+      return { ...account, token: updatedToken };
+    }
+    const latest = await CloudAccountRepo.getAccount(account.id);
+    return latest ?? { ...account, token: updatedToken };
+  } catch (error) {
+    logger.warn(`Workspace token refresh failed for ${account.email}`, error);
+    try {
+      const current = await CloudAccountRepo.getAccount(account.id);
+      if (current) {
+        await markAccountStatusFromError(current, error, (loaded) => {
+          if (!loaded || loaded.id !== account.id) {
+            throw new Error('Account changed while updating workspace token status');
+          }
+        });
+      }
+    } catch {
+      // Best-effort status persistence; caller still receives failure below.
+    }
+
+    if (error instanceof CloudAccountRefreshBlockedError) {
+      throw new WorkspaceValidationError(
+        `Google account "${account.email}" requires re-authentication before launching this workspace`,
+      );
+    }
+
+    if (!account.token.access_token || expiry <= nowSeconds) {
+      throw new WorkspaceValidationError(
+        `Failed to refresh access token for "${account.email}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    return account;
+  }
+}
+
+function ensureAndApplyWorkspaceDeviceProfile(
+  account: CloudAccount,
+  userDataDir: string,
+  pathOptions: PathResolutionOptions,
+): CloudAccount {
+  let activeAccount = account;
+  let boundProfile: DeviceProfile | undefined = activeAccount.device_profile;
+
+  if (!boundProfile && activeAccount.id) {
+    try {
+      const guard = captureDeviceBindingWriteGuard(activeAccount);
+      const generated = generateDeviceProfile();
+      CloudAccountDeviceBindingStore.setDeviceBinding(
+        activeAccount.id,
+        generated,
+        'auto_generated',
+        guard,
+      );
+      boundProfile = generated;
+      activeAccount = { ...activeAccount, device_profile: generated };
+    } catch (error) {
+      logger.warn(
+        `Could not persist auto-generated device profile for workspace account ${activeAccount.email}:`,
+        error,
+      );
+    }
+  }
+
+  if (boundProfile && isIdentityProfileApplyEnabled()) {
+    try {
+      const machineIdPath = path.join(userDataDir, 'machineid');
+      writePrivateFileAtomically(machineIdPath, boundProfile.devDeviceId);
+    } catch (error) {
+      logger.warn(`Failed to write workspace machineid for ${activeAccount.email}:`, error);
+    }
+
+    try {
+      applyDeviceProfile(boundProfile, 'ide', pathOptions);
+    } catch (error) {
+      logger.warn(`Failed to apply bound device profile to workspace ${userDataDir}:`, error);
+    }
+  }
+
+  return activeAccount;
+}
+
+async function defaultPrepareWorkspaceAccount(
+  account: CloudAccount,
+  userDataDir: string,
+  pathOptions: PathResolutionOptions,
+): Promise<CloudAccount> {
+  const withFreshToken = await ensureFreshWorkspaceToken(account);
+  return ensureAndApplyWorkspaceDeviceProfile(withFreshToken, userDataDir, pathOptions);
 }
 
 export function createWorkspaceLifecycleService(
@@ -37,6 +186,7 @@ export function createWorkspaceLifecycleService(
 ): WorkspaceLifecycleDelegate {
   const getProfileRepo = () => deps.profileRepo ?? WorkspaceProfileRepo;
   const getCloudAccountRepo = () => deps.cloudAccountRepo ?? defaultCloudAccountRepo;
+  const prepareAccount = deps.prepareWorkspaceAccount ?? defaultPrepareWorkspaceAccount;
 
   const readProfile = async (id: string): Promise<WorkspaceProfile> => {
     const profile = await getProfileRepo().getProfile(id);
@@ -45,6 +195,7 @@ export function createWorkspaceLifecycleService(
     }
     return profile;
   };
+
   const startProfile = async (profile: WorkspaceProfile): Promise<{ pid: number }> => {
     const isolatedHome = path.join(profile.userDataDir, 'home');
     const context = await prepareLaunchContext('ide', {
@@ -59,9 +210,10 @@ export function createWorkspaceLifecycleService(
     if (context.processes.length) {
       return { pid: context.processes[0].pid };
     }
+
     // Fetch bound Google account
-    const account = await getCloudAccountRepo().getAccount(profile.accountId);
-    if (!account) {
+    const loadedAccount = await getCloudAccountRepo().getAccount(profile.accountId);
+    if (!loadedAccount) {
       throw new WorkspaceValidationError(
         `Bound Google account "${profile.accountId}" not found in account pool`,
       );
@@ -70,10 +222,15 @@ export function createWorkspaceLifecycleService(
     const storageDir = path.join(profile.userDataDir, 'User', 'globalStorage');
     fs.mkdirSync(storageDir, { recursive: true });
 
+    const account = await prepareAccount(loadedAccount, profile.userDataDir, context.pathOptions);
+
     const credentials: ClientAccountCredentials = {
       email: account.email,
       name: account.name || account.email,
       token: account.token,
+      ...(process.platform === 'darwin' && account.device_profile
+        ? { serviceMachineId: account.device_profile.macMachineId }
+        : {}),
     };
 
     const preparedWrite = await prepareClientAccountWrite(
@@ -130,6 +287,7 @@ export function createWorkspaceLifecycleService(
     );
     return { pid: result.pid };
   };
+
   const statuses = async (profiles: WorkspaceProfile[]): Promise<WorkspaceProfileStatus[]> => {
     if (!profiles.length) {
       return [];

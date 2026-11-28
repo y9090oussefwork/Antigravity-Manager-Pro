@@ -505,7 +505,11 @@ describe('Workspace Credential Provisioning (R3)', () => {
 
       const profileGemini = path.join(isolatedHomeA, '.gemini');
       expect(fs.lstatSync(path.join(profileGemini, 'config')).isSymbolicLink()).toBe(true);
-      expect(fs.lstatSync(path.join(profileGemini, 'antigravity')).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(profileGemini, 'antigravity')).isSymbolicLink()).toBe(false);
+      expect(
+        fs.lstatSync(path.join(profileGemini, 'antigravity', 'templates')).isSymbolicLink(),
+      ).toBe(true);
+      expect(fs.existsSync(path.join(profileGemini, 'antigravity', 'installation_id'))).toBe(true);
       expect(fs.lstatSync(path.join(profileGemini, 'skills')).isSymbolicLink()).toBe(true);
 
       expect(
@@ -985,8 +989,12 @@ describe('Workspace Credential Provisioning (R3)', () => {
       // Run provisionGeminiCustomizations
       provisionGeminiCustomizations(isolatedHome, hostGeminiDir);
 
-      // Verify antigravity and config are now symlinks to host
-      expect(fs.lstatSync(profileAntigravity).isSymbolicLink()).toBe(true);
+      // Verify antigravity runtime root stays isolated with its own installation_id while customizations and config link to host
+      expect(fs.lstatSync(profileAntigravity).isSymbolicLink()).toBe(false);
+      expect(fs.lstatSync(path.join(profileAntigravity, 'installation_id')).isSymbolicLink()).toBe(
+        false,
+      );
+      expect(fs.lstatSync(path.join(profileAntigravity, 'brain')).isSymbolicLink()).toBe(true);
       expect(fs.lstatSync(profileConfig).isSymbolicLink()).toBe(true);
 
       // Verify host brain transcripts and skills are accessible through profile symlinks
@@ -1030,6 +1038,36 @@ describe('Workspace Credential Provisioning (R3)', () => {
           path.join(profileAntigravity, 'brain', 'unique-user-conv', 'transcript.jsonl'),
         ),
       ).toBe(true);
+    });
+
+    it('unlinks legacy antigravity junction without touching host files and writes a unique workspace installation_id', () => {
+      const hostAntigravity = path.join(hostGeminiDir, 'antigravity');
+      const hostBrainConv = path.join(hostAntigravity, 'brain', 'shared-conv', 'note.md');
+      fs.mkdirSync(path.dirname(hostBrainConv), { recursive: true });
+      fs.writeFileSync(hostBrainConv, 'keep host intact');
+      fs.writeFileSync(path.join(hostAntigravity, 'installation_id'), 'host-shared-installation-id');
+
+      const profileAntigravity = path.join(profileGeminiDir, 'antigravity');
+      fs.mkdirSync(profileGeminiDir, { recursive: true });
+      fs.symlinkSync(
+        hostAntigravity,
+        profileAntigravity,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+
+      expect(provisionGeminiCustomizations(isolatedHome, hostGeminiDir)).toBe(true);
+
+      expect(fs.lstatSync(profileAntigravity).isSymbolicLink()).toBe(false);
+      expect(fs.readFileSync(hostBrainConv, 'utf8')).toBe('keep host intact');
+      expect(fs.readFileSync(path.join(hostAntigravity, 'installation_id'), 'utf8')).toBe(
+        'host-shared-installation-id',
+      );
+      expect(fs.readFileSync(path.join(profileAntigravity, 'installation_id'), 'utf8')).not.toBe(
+        'host-shared-installation-id',
+      );
+      expect(fs.readFileSync(path.join(profileAntigravity, 'brain', 'shared-conv', 'note.md'), 'utf8')).toBe(
+        'keep host intact',
+      );
     });
 
     it('reconcileAllWorkspaceProfiles synchronizes multiple registered profiles cleanly', async () => {

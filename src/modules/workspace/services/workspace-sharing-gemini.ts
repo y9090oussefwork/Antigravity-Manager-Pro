@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { logger } from '@/shared/logging/logger';
 import os from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { and, count, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -11,6 +11,158 @@ import { sqliteSchema } from '@/shared/persistence/database/sqlite-metadata';
 import { safeSymlink } from './workspace-sharing-files';
 
 const conversationSummaries = sqliteTable('conversation_summaries', {});
+
+/**
+ * Runtime/identity entries inside `~/.gemini/antigravity` that MUST stay isolated per workspace so
+ * concurrent or rotated accounts never share one host `installation_id` or daemon/state stream.
+ */
+const ISOLATED_ANTIGRAVITY_RUNTIME_ENTRIES = new Set([
+  'installation_id',
+  'antigravity_state.pbtxt',
+  'agyhub_summaries_proto.pb',
+  'bin',
+  'browser_recordings',
+  'cache',
+  'cli.log',
+  'code_tracker',
+  'conversation_summaries.db',
+  'conversation_summaries.db-journal',
+  'conversation_summaries.db-wal',
+  'conversation_summaries.db-shm',
+  'crashes',
+  'daemon',
+  'implicit',
+  'log',
+  'presence',
+  'sidecar_data',
+  '.ide_migration',
+]);
+
+function deriveWorkspaceInstallationId(isolatedHome: string): string {
+  const hash = createHash('sha256')
+    .update(`workspace-installation-id:${path.resolve(isolatedHome).toLowerCase()}`)
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function unlinkDirectorySymlinkOnly(targetPath: string): void {
+  try {
+    fs.unlinkSync(targetPath);
+  } catch {
+    fs.rmdirSync(targetPath);
+  }
+}
+
+function ensureIsolatedInstallationId(destAntigravityDir: string, srcAntigravityDir: string, isolatedHome: string): void {
+  const destIdPath = path.join(destAntigravityDir, 'installation_id');
+  const srcIdPath = path.join(srcAntigravityDir, 'installation_id');
+
+  try {
+    const stat = fs.lstatSync(destIdPath);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(destIdPath);
+    }
+  } catch {
+    // Missing file is initialized below.
+  }
+
+  let existingId: string | null = null;
+  if (fs.existsSync(destIdPath)) {
+    try {
+      existingId = fs.readFileSync(destIdPath, 'utf8').trim();
+    } catch {
+      existingId = null;
+    }
+  }
+
+  let hostId: string | null = null;
+  if (fs.existsSync(srcIdPath)) {
+    try {
+      hostId = fs.readFileSync(srcIdPath, 'utf8').trim();
+    } catch {
+      hostId = null;
+    }
+  }
+
+  if (!existingId || (hostId && existingId === hostId)) {
+    fs.writeFileSync(destIdPath, deriveWorkspaceInstallationId(isolatedHome), 'utf8');
+  }
+}
+
+function shareIsolatedAntigravityCustomizations(
+  srcAntigravityDir: string,
+  destAntigravityDir: string,
+  isolatedHome: string,
+): boolean {
+  let complete = true;
+
+  try {
+    const destStat = fs.lstatSync(destAntigravityDir);
+    if (destStat.isSymbolicLink()) {
+      unlinkDirectorySymlinkOnly(destAntigravityDir);
+    }
+  } catch {
+    // Destination doesn't exist yet.
+  }
+
+  const destIsScaffoldOnly =
+    fs.existsSync(destAntigravityDir) &&
+    isStaleOrScaffoldGeminiDir(destAntigravityDir, 'antigravity');
+
+  fs.mkdirSync(destAntigravityDir, { recursive: true });
+  ensureIsolatedInstallationId(destAntigravityDir, srcAntigravityDir, isolatedHome);
+
+  const entries = fs.readdirSync(srcAntigravityDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (ISOLATED_ANTIGRAVITY_RUNTIME_ENTRIES.has(entry.name)) {
+      continue;
+    }
+
+    const srcItem = path.join(srcAntigravityDir, entry.name);
+    const destItem = path.join(destAntigravityDir, entry.name);
+
+    let isDirectory = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      try {
+        isDirectory = fs.statSync(srcItem).isDirectory();
+      } catch {
+        continue;
+      }
+    } else if (!isDirectory && !entry.isFile()) {
+      continue;
+    }
+
+    try {
+      const destItemStat = fs.lstatSync(destItem);
+      if (!destItemStat.isSymbolicLink()) {
+        if (
+          destIsScaffoldOnly &&
+          isDirectory &&
+          destItemStat.isDirectory() &&
+          fs.readdirSync(destItem).length === 0
+        ) {
+          fs.rmdirSync(destItem);
+        } else {
+          // Keep physical pre-existing workspace files/directories untouched (for example custom local state).
+          continue;
+        }
+      }
+    } catch {
+      // Destination entry does not exist yet.
+    }
+
+    const linked = safeSymlink(srcItem, destItem, isDirectory ? 'dir' : 'file');
+    if (!linked) {
+      complete = false;
+    }
+  }
+
+  return complete;
+}
 
 export function isStaleOrScaffoldGeminiDir(targetDir: string, dirName: string): boolean {
   try {
@@ -116,9 +268,6 @@ export function isStaleOrScaffoldGeminiDir(targetDir: string, dirName: string): 
         }
       }
 
-      // If brain, conversations, and conversation_summaries have no user conversations,
-      // the remaining files (installation_id, antigravity_state.pbtxt, crashes, empty bin)
-      // are standard scaffolding.
       return true;
     }
 
@@ -224,8 +373,24 @@ export function provisionGeminiCustomizations(
 
     fs.mkdirSync(profileGeminiDir, { recursive: true });
 
-    // Allowlisted customization subdirectories ONLY
-    const customDirs = ['antigravity', 'config', 'skills'];
+    const antigravitySrc = path.join(effectiveHostGeminiDir, 'antigravity');
+    const antigravityDest = path.join(profileGeminiDir, 'antigravity');
+    if (fs.existsSync(antigravitySrc)) {
+      try {
+        complete =
+          shareIsolatedAntigravityCustomizations(antigravitySrc, antigravityDest, isolatedHome) &&
+          complete;
+      } catch (antigravityErr) {
+        logger.warn(
+          `Failed to reconcile isolated Gemini runtime directory "${antigravityDest}":`,
+          antigravityErr,
+        );
+        complete = false;
+      }
+    }
+
+    // Allowlisted pure customization subdirectories ONLY
+    const customDirs = ['config', 'skills'];
     for (const dir of customDirs) {
       const src = path.join(effectiveHostGeminiDir, dir);
       const dest = path.join(profileGeminiDir, dir);

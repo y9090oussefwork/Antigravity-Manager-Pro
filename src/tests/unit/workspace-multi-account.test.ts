@@ -490,4 +490,59 @@ describe('workspace multi-account support', () => {
       classifyWorkspaceAccountStatus(account, 'other-active', GEMINI_ONLY_QUOTA_VISIBILITY),
     ).toBe('available');
   });
+
+  it('excludes validation_required and service_disabled accounts from auto-switch and rotates away when flagged', async () => {
+    const runningWorkspace: WorkspaceProfile = {
+      id: '55555555-5555-4555-8555-555555555555',
+      name: 'Validation Quarantine Workspace',
+      accountId: 'acc-flagged-active',
+      accountIds: ['acc-flagged-active', 'acc-flagged-backup', 'acc-clean-backup'],
+      autoSwitchEnabled: true,
+      projectPath: '/tmp/ws-validation',
+      userDataDir: '/tmp/profiles/ws-validation',
+      createdAt: 1,
+      lastLaunchedAt: null,
+    };
+
+    const flaggedActive = makeCoreAccount('acc-flagged-active', 95);
+    flaggedActive.status_reason = 'validation_required';
+    flaggedActive.health = {
+      validation: {
+        status: 'requires_action',
+        reason: 'VALIDATION_REQUIRED',
+        detected_at_ms: 1,
+        next_probe_at_ms: 2,
+      },
+    };
+
+    const flaggedBackup = makeCoreAccount('acc-flagged-backup', 100);
+    flaggedBackup.health = {
+      validation: {
+        status: 'requires_action',
+        reason: 'VALIDATION_REQUIRED',
+        detected_at_ms: 1,
+        next_probe_at_ms: 2,
+      },
+    };
+
+    const cleanBackup = makeCoreAccount('acc-clean-backup', 70);
+    const switchWorkspaceAccount = vi.fn(async () => undefined);
+
+    const switched = await checkAndSwitchWorkspacesIfNeeded({
+      listProfiles: async () => [runningWorkspace],
+      getStatuses: async () => [{ running: true, pid: 777 }],
+      getAccounts: async () => [flaggedActive, flaggedBackup, cleanBackup],
+      isOAuthBlocked: () => false,
+      switchWorkspaceAccount,
+    });
+
+    expect(switched).toEqual([
+      {
+        workspaceId: runningWorkspace.id,
+        fromAccountId: 'acc-flagged-active',
+        toAccountId: 'acc-clean-backup',
+      },
+    ]);
+    expect(switchWorkspaceAccount).toHaveBeenCalledWith(runningWorkspace.id, 'acc-clean-backup');
+  });
 });

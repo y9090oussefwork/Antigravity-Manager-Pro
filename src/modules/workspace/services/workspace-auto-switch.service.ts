@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { isAccountOAuthRecoveryBlocked } from '@/modules/cloud-account/persistence/oauth-recovery-service';
+import { refreshAccountQuotaCore } from '@/modules/cloud-account/services/cloud-account-quota-refresh.service';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 import { logger } from '@/shared/logging/logger';
 import { WorkspaceProfileRepo } from '../persistence/workspace-profile-repo';
@@ -15,12 +18,31 @@ export interface WorkspaceAutoSwitchDependencies {
   isAccountDepleted: (account: CloudAccount) => boolean;
   isOAuthBlocked: (accountId: string) => boolean;
   switchWorkspaceAccount: (workspaceId: string, accountId: string) => Promise<void>;
+  probeLiveVerificationError?: (
+    profile: WorkspaceProfile,
+    activeAccount: CloudAccount,
+  ) => Promise<CloudAccount | null>;
 }
 
 export interface WorkspaceAutoSwitchResult {
   workspaceId: string;
   fromAccountId: string;
   toAccountId: string;
+}
+
+const LIVE_VERIFICATION_ERROR_PATTERN =
+  /PERMISSION_DENIED\s*\(code 403\):\s*Verify your account to continue/i;
+const LOG_TAIL_BYTES = 16 * 1024;
+
+export function isWorkspaceAccountHealthBlocked(account: CloudAccount): boolean {
+  return Boolean(
+    account.status !== 'active' ||
+      account.status_reason === 'validation_required' ||
+      account.status_reason === 'service_disabled' ||
+      account.health?.validation?.status === 'requires_action' ||
+      account.health?.service_disabled ||
+      account.health?.oauth?.refresh_blocked,
+  );
 }
 
 function getAverageQuotaPercentage(account: CloudAccount): number {
@@ -30,6 +52,73 @@ function getAverageQuotaPercentage(account: CloudAccount): number {
   }
   const sum = models.reduce((total, model) => total + model.percentage, 0);
   return sum / models.length;
+}
+
+function hasRecentWorkspaceVerificationLogError(profile: WorkspaceProfile): boolean {
+  const logDir = path.join(profile.userDataDir, 'home', '.gemini', 'antigravity', 'log');
+  if (!fs.existsSync(logDir)) {
+    return false;
+  }
+
+  let newestLogPath: string | null = null;
+  let newestMtimeMs = 0;
+
+  try {
+    const entries = fs.readdirSync(logDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^cli-.*\.log$/i.test(entry.name)) {
+        continue;
+      }
+      const fullPath = path.join(logDir, entry.name);
+      const stat = fs.statSync(fullPath);
+      if (stat.mtimeMs > newestMtimeMs) {
+        newestMtimeMs = stat.mtimeMs;
+        newestLogPath = fullPath;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  if (!newestLogPath) {
+    return false;
+  }
+  if (profile.lastLaunchedAt && newestMtimeMs < profile.lastLaunchedAt) {
+    return false;
+  }
+
+  try {
+    const fd = fs.openSync(newestLogPath, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const start = Math.max(0, size - LOG_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      fs.readSync(fd, buffer, 0, buffer.length, start);
+      return LIVE_VERIFICATION_ERROR_PATTERN.test(buffer.toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function defaultProbeLiveVerificationError(
+  profile: WorkspaceProfile,
+  activeAccount: CloudAccount,
+): Promise<CloudAccount | null> {
+  if (!hasRecentWorkspaceVerificationLogError(profile)) {
+    return null;
+  }
+  try {
+    logger.info(
+      `WorkspaceAutoSwitch: Detected 403 verification error in "${profile.name}" log; probing health for ${activeAccount.email}`,
+    );
+    return await refreshAccountQuotaCore(activeAccount.id);
+  } catch (error) {
+    logger.warn(`WorkspaceAutoSwitch: Live health probe failed for ${activeAccount.email}`, error);
+    return (await CloudAccountRepo.getAccount(activeAccount.id)) ?? null;
+  }
 }
 
 function pickBestCandidateAccount(
@@ -50,7 +139,7 @@ function pickBestCandidateAccount(
     if (deps.isOAuthBlocked(candidate.id)) {
       continue;
     }
-    if (candidate.status !== 'active' || !candidate.quota) {
+    if (isWorkspaceAccountHealthBlocked(candidate) || !candidate.quota) {
       continue;
     }
     if (deps.isAccountDepleted(candidate)) {
@@ -99,6 +188,8 @@ export async function checkAndSwitchWorkspacesIfNeeded(
       (async (workspaceId, accountId) => {
         await WorkspaceProfileService.update({ id: workspaceId, accountId });
       }),
+    probeLiveVerificationError:
+      customDeps?.probeLiveVerificationError ?? defaultProbeLiveVerificationError,
   };
 
   const profiles = await deps.listProfiles();
@@ -122,10 +213,18 @@ export async function checkAndSwitchWorkspacesIfNeeded(
       continue;
     }
 
-    const activeAccount = accountMap.get(profile.accountId);
+    let activeAccount = accountMap.get(profile.accountId);
+    if (activeAccount && !isWorkspaceAccountHealthBlocked(activeAccount) && deps.probeLiveVerificationError) {
+      const probed = await deps.probeLiveVerificationError(profile, activeAccount);
+      if (probed) {
+        activeAccount = probed;
+        accountMap.set(probed.id, probed);
+      }
+    }
+
     const needsSwitch =
       !activeAccount ||
-      activeAccount.status !== 'active' ||
+      isWorkspaceAccountHealthBlocked(activeAccount) ||
       deps.isAccountDepleted(activeAccount);
     if (!needsSwitch) {
       continue;

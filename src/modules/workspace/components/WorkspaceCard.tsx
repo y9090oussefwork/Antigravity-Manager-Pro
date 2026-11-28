@@ -12,6 +12,9 @@ import {
   Shield,
   Zap,
   Repeat2,
+  ExternalLink,
+  LogIn,
+  TriangleAlert,
 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -46,6 +49,8 @@ export interface WorkspaceCardProps {
   onDelete: (workspace: WorkspaceProfileView) => void;
   onSwitchAccount?: (workspaceId: string, accountId: string) => void | Promise<void>;
   onToggleAutoSwitch?: (workspaceId: string, enabled: boolean) => void | Promise<void>;
+  onVerifyAccount?: (accountId: string) => void;
+  onReauthAccount?: (target: { id: string; email: string }) => void;
   isLaunching?: boolean;
   isStopping?: boolean;
   isSwitchingAccount?: boolean;
@@ -65,6 +70,8 @@ export const WorkspaceCard: React.FC<WorkspaceCardProps> = ({
   onDelete,
   onSwitchAccount,
   onToggleAutoSwitch,
+  onVerifyAccount,
+  onReauthAccount,
   isLaunching = false,
   isStopping = false,
   isSwitchingAccount = false,
@@ -227,6 +234,45 @@ export const WorkspaceCard: React.FC<WorkspaceCardProps> = ({
               className="mt-2"
             />
           )}
+          {account &&
+            (account.health?.validation?.status === 'requires_action' ||
+              account.status_reason === 'validation_required' ||
+              account.health?.oauth?.refresh_blocked ||
+              account.status === 'expired' ||
+              account.status_reason === 'oauth_reauth') && (
+              <div className="border-destructive/30 bg-destructive/5 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs">
+                <span className="text-destructive flex items-center gap-1.5 font-medium">
+                  <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{t('cloud.card.validationRequired', 'Verification Required')}</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {account.health?.validation?.has_verification_link && onVerifyAccount && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="destructive"
+                      onClick={() => onVerifyAccount(account.id)}
+                      className="h-6 gap-1 px-2 text-xs"
+                    >
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      {t('cloud.card.completeValidation', 'Verify')}
+                    </Button>
+                  )}
+                  {onReauthAccount && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onReauthAccount({ id: account.id, email: account.email })}
+                      className="h-6 gap-1 px-2 text-xs"
+                    >
+                      <LogIn className="h-3 w-3" aria-hidden="true" />
+                      {t('cloud.card.signInAgain', 'Sign in again')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
         </div>
 
         {/* Assigned Account Pool & Per-Project Auto-Switch */}

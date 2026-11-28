@@ -5,8 +5,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useToast } from '@/components/ui/use-toast';
 import { QuotaGroupVisibilityMenu } from '@/modules/cloud-account/components/QuotaGroupVisibilityMenu';
+import {
+  CloudAccountLoginDialog,
+  type ReauthAccountTarget,
+} from '@/modules/cloud-account/components/CloudAccountLoginDialog';
 import { useQuotaGroupVisibility } from '@/modules/cloud-account/hooks/useQuotaGroupVisibility';
 import { useCloudAccounts } from '@/modules/cloud-account/hooks/useCloudAccounts';
+import { useOpenAccountValidationLink } from '@/modules/cloud-account/hooks/useOpenAccountValidationLink';
 import {
   useWorkspaces,
   useCreateWorkspace,
@@ -76,6 +81,8 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
   const { t } = useTranslation();
   const { toast } = useToast();
   const [quotaGroupVisibility, setQuotaGroupVisibility] = useQuotaGroupVisibility();
+  const validationLink = useOpenAccountValidationLink();
+  const [reauthTarget, setReauthTarget] = useState<ReauthAccountTarget | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const queryWorkspaces = useWorkspaces({ enabled: customWorkspaces === undefined });
   const queryAccounts = useCloudAccounts(
@@ -407,6 +414,8 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
               onDelete={setDeletingWorkspace}
               onSwitchAccount={handleSwitchAccount}
               onToggleAutoSwitch={handleToggleAutoSwitch}
+              onVerifyAccount={(accountId) => validationLink.open(accountId)}
+              onReauthAccount={setReauthTarget}
               isLaunching={launchMutation.isPending && launchMutation.variables === ws.id}
               isStopping={stopMutation.isPending && stopMutation.variables === ws.id}
               isSwitchingAccount={switchingState?.workspaceId === ws.id}
@@ -437,6 +446,19 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
         onConfirm={handleDeleteConfirm}
         isDeleting={deleteMutation.isPending}
       />
+
+      {reauthTarget && (
+        <CloudAccountLoginDialog
+          hideTrigger
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) {
+              setReauthTarget(null);
+            }
+          }}
+          reauthAccount={reauthTarget}
+        />
+      )}
     </div>
   );
 };

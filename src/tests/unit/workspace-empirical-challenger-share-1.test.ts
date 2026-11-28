@@ -157,10 +157,9 @@ describe('Empirical Challenger 1: Strict Credential & Authentication Isolation I
       const entries = fs.readdirSync(profileGeminiDir);
       expect(entries.sort()).toEqual(['antigravity', 'config', 'skills'].sort());
 
-      for (const entry of entries) {
-        const fullPath = path.join(profileGeminiDir, entry);
-        expect(fs.lstatSync(fullPath).isSymbolicLink()).toBe(true);
-      }
+      expect(fs.lstatSync(path.join(profileGeminiDir, 'config')).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(profileGeminiDir, 'skills')).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(profileGeminiDir, 'antigravity')).isSymbolicLink()).toBe(false);
     });
 
     it('1.2: host state.vscdb auth keys (antigravityUnifiedStateSync.oauthToken, antigravityAuthStatus, antigravityOnboarding) NEVER leak into profile state.vscdb during history seeding', () => {

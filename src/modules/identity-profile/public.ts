@@ -7,8 +7,11 @@ import {
 } from './ipc/handler';
 
 export {
+  applyDeviceProfile,
   ensureIdentityProfileStorage,
   ensureGlobalOriginalFromCurrentStorage,
+  generateDeviceProfile,
+  isIdentityProfileApplyEnabled,
 } from './ipc/handler';
 
 /** Prepare the desktop target without requiring an installation for account collection. */
