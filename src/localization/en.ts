@@ -1772,6 +1772,15 @@ const en = {
     providerGroupings: 'Provider Groupings',
     addAccount: 'Add Account',
     checkQuota: 'Check Quota Now',
+    attention: {
+      title: 'Isolated accounts needing attention',
+      description:
+        'These accounts require verification or re-authentication and are excluded from auto-switch and proxy rotation until resolved.',
+      'check-all': 'Check accounts',
+      recheck: 'Recheck',
+      show: 'Show',
+      hide: 'Hide',
+    },
     polling: 'Polling triggered',
     globalQuota: 'Global Quota',
     weeklyQuota: 'Weekly Quota',

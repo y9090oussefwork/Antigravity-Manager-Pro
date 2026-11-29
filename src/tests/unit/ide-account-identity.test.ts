@@ -1,5 +1,8 @@
 // @vitest-environment node
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { ProcessInfo } from '@draculabo/sysinfo-process-enhanced';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -176,5 +179,78 @@ describe('IDE Agent identity confirmation', () => {
     await expect(
       confirmIdeAccountIdentity(context, root.pid, 'target@example.org', 80),
     ).rejects.toThrow();
+  });
+
+  it('confirms identity via daemon hub_<port>.json when --csrf_token is omitted from argv', async () => {
+    const tmpGeminiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-hub-daemon-'));
+    try {
+      const binDir = path.join(tmpGeminiDir, 'bin');
+      const daemonDir = path.join(tmpGeminiDir, 'antigravity', 'daemon');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(daemonDir, { recursive: true });
+      const hubName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+      const hubExe = path.join(binDir, hubName);
+      fs.writeFileSync(
+        path.join(daemonDir, `hub_${port}.json`),
+        JSON.stringify({
+          pid: 12,
+          httpPort: port,
+          httpsPort: port + 1,
+          csrfToken: 'synthetic-csrf',
+        }),
+      );
+      mocks.read.mockResolvedValue([
+        root,
+        host,
+        hub({
+          exe: hubExe,
+          cmd: [hubName, '--hub', `--hub-port=${port}`, '--app_data_dir=antigravity'],
+        }),
+      ]);
+
+      await confirmIdeAccountIdentity(context, root.pid, 'target@example.org', 1500);
+      expect(headersValid).toBe(true);
+      expect(requests).toEqual([
+        '/exa.language_server_pb.LanguageServerService/GetAuthStatus',
+        '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+      ]);
+    } finally {
+      fs.rmSync(tmpGeminiDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a daemon hub_<port>.json whose pid does not match the running hub', async () => {
+    const tmpGeminiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-hub-daemon-stale-'));
+    try {
+      const binDir = path.join(tmpGeminiDir, 'bin');
+      const daemonDir = path.join(tmpGeminiDir, 'antigravity', 'daemon');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(daemonDir, { recursive: true });
+      const hubName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+      const hubExe = path.join(binDir, hubName);
+      fs.writeFileSync(
+        path.join(daemonDir, `hub_${port}.json`),
+        JSON.stringify({
+          pid: 99999,
+          httpPort: port,
+          csrfToken: 'synthetic-csrf',
+        }),
+      );
+      mocks.read.mockResolvedValue([
+        root,
+        host,
+        hub({
+          exe: hubExe,
+          cmd: [hubName, '--hub', `--hub-port=${port}`, '--app_data_dir=antigravity'],
+        }),
+      ]);
+
+      await expect(
+        confirmIdeAccountIdentity(context, root.pid, 'target@example.org', 80),
+      ).rejects.toMatchObject({ messageKey: 'process-runtime.switched-identity-unconfirmed' });
+      expect(requests).toEqual([]);
+    } finally {
+      fs.rmSync(tmpGeminiDir, { recursive: true, force: true });
+    }
   });
 });

@@ -2021,6 +2021,15 @@ const ptBR = {
     providerGroupings: 'Agrupamentos de Provedores',
     addAccount: 'Adicionar Conta',
     checkQuota: 'Verificar Cota Agora',
+    attention: {
+      title: 'Contas isoladas que precisam de atencao',
+      description:
+        'Estas contas precisam de verificacao ou novo login e ficam excluidas da troca automatica e do proxy ate serem resolvidas.',
+      'check-all': 'Verificar contas',
+      recheck: 'Verificar novamente',
+      show: 'Mostrar',
+      hide: 'Ocultar',
+    },
     polling: 'Consulta iniciada',
     globalQuota: 'Cota Global',
     weeklyQuota: 'Cota Semanal',

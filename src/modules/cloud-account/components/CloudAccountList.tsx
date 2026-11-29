@@ -33,7 +33,9 @@ import { readCloudAccountSwitchErrorCode } from '@/modules/cloud-account/service
 import { useCloudAccountListView } from '@/modules/cloud-account/hooks/useCloudAccountListView';
 import type { GridLayout } from '@/modules/cloud-account/components/CloudAccountList.constants';
 import { CloudAccountBatchActionBar } from '@/modules/cloud-account/components/CloudAccountBatchActionBar';
+import { CloudAccountAttentionSection } from '@/modules/cloud-account/components/CloudAccountAttentionSection';
 import { CloudAccountGrid } from '@/modules/cloud-account/components/CloudAccountGrid';
+import { partitionCloudAccountsByHealth } from '@/modules/cloud-account/utils/accountValidationStatus';
 import {
   CloudAccountLoadError,
   CloudAccountLoadingState,
@@ -181,12 +183,23 @@ function CloudAccountListContent() {
     });
   }, [sortedAccounts, modelCategory, modelCategoryOverrides, normalizedSearchQuery]);
 
+  const { healthyAccounts, attentionAccounts } = useMemo(
+    () => partitionCloudAccountsByHealth(filteredAccounts),
+    [filteredAccounts],
+  );
+
   const filteredVisibleAccountIds = useMemo(
     () =>
-      normalizedSearchQuery || modelCategory !== 'all'
-        ? filteredAccounts.map((account) => account.id)
+      normalizedSearchQuery || modelCategory !== 'all' || attentionAccounts.length > 0
+        ? healthyAccounts.map((account) => account.id)
         : visibleAccountIds,
-    [filteredAccounts, modelCategory, normalizedSearchQuery, visibleAccountIds],
+    [
+      attentionAccounts.length,
+      healthyAccounts,
+      modelCategory,
+      normalizedSearchQuery,
+      visibleAccountIds,
+    ],
   );
 
   const { refreshSelectedAccounts, deleteSelectedAccounts } = useCloudAccountBatchActions({
@@ -465,28 +478,40 @@ function CloudAccountListContent() {
         onSearchQueryChange={setSearchQuery}
       />
 
-      <CloudAccountGrid
-        accounts={filteredAccounts}
-        sourceAccountCount={accounts?.length ?? 0}
-        gridLayout={gridLayout}
-        quotaWindow={quotaWindow}
-        quotaGroupVisibility={quotaGroupVisibility}
-        isMinimalMode={isMinimalMode}
-        compactQuotaSummary={compactQuotaSummary}
-        recommendationsByAccount={recommendationsByAccount}
-        hasActiveTierFilter={hasActiveTierFilter}
+      <CloudAccountAttentionSection
+        accounts={attentionAccounts}
+        isCheckingAll={forcePollMutation.isPending}
         refreshingAccountId={refreshingAccountId}
         deletingAccountId={deletingAccountId}
-        switchingAccountId={switchingAccountId}
-        switchingTarget={switchingTarget}
+        onCheckAll={handleForcePoll}
         onRefresh={handleRefresh}
         onDelete={handleDelete}
-        onSwitch={handleSwitch}
-        onManageIdentity={handleManageIdentity}
-        onResetTierFilter={() => {
-          resetTierFilter();
-        }}
       />
+
+      {(healthyAccounts.length > 0 || attentionAccounts.length === 0) && (
+        <CloudAccountGrid
+          accounts={healthyAccounts}
+          sourceAccountCount={accounts?.length ?? 0}
+          gridLayout={gridLayout}
+          quotaWindow={quotaWindow}
+          quotaGroupVisibility={quotaGroupVisibility}
+          isMinimalMode={isMinimalMode}
+          compactQuotaSummary={compactQuotaSummary}
+          recommendationsByAccount={recommendationsByAccount}
+          hasActiveTierFilter={hasActiveTierFilter}
+          refreshingAccountId={refreshingAccountId}
+          deletingAccountId={deletingAccountId}
+          switchingAccountId={switchingAccountId}
+          switchingTarget={switchingTarget}
+          onRefresh={handleRefresh}
+          onDelete={handleDelete}
+          onSwitch={handleSwitch}
+          onManageIdentity={handleManageIdentity}
+          onResetTierFilter={() => {
+            resetTierFilter();
+          }}
+        />
+      )}
 
       <CloudAccountBatchActionBar
         visibleAccountIds={filteredVisibleAccountIds}

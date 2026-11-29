@@ -671,4 +671,108 @@ describe('AutoSwitchService', () => {
       id: 'flash-high-argon-exhausted',
     });
   });
+
+  it('skips candidates that require verification, have service disabled, or are refresh-blocked', async () => {
+    const { CloudAccountRepo } = await import('@/modules/cloud-account/persistence/cloudHandler');
+    const { CloudAccountSettingsStore } =
+      await import('@/modules/cloud-account/persistence/cloud-account-settings-store');
+    const { AutoSwitchService } =
+      await import('@/modules/cloud-account/services/AutoSwitchService');
+
+    const fullQuota: CloudQuotaData = {
+      models: {
+        'gemini-3.8-flash-high': { percentage: 100, resetTime: '' },
+      },
+    };
+
+    vi.mocked(CloudAccountSettingsStore.getSetting).mockReturnValue({});
+    vi.mocked(CloudAccountRepo.getAccounts).mockResolvedValue([
+      createAccount('current', {
+        models: { 'gemini-3.8-flash-high': { percentage: 0, resetTime: '' } },
+      }),
+      createAccount('needs-validation-reason', fullQuota, {
+        status_reason: 'validation_required',
+      }),
+      createAccount('needs-validation-health', fullQuota, {
+        health: {
+          validation: {
+            status: 'requires_action',
+            reason: 'VALIDATION_REQUIRED',
+            detected_at_ms: 1700000000000,
+            next_probe_at_ms: 1700000600000,
+          },
+        },
+      }),
+      createAccount('service-disabled', fullQuota, {
+        health: {
+          service_disabled: {
+            status: 'disabled',
+            reason: 'SERVICE_DISABLED',
+            detected_at_ms: 1700000000000,
+          },
+        },
+      }),
+      createAccount('refresh-blocked', fullQuota, {
+        health: { oauth: { refresh_blocked: true } },
+      }),
+      createAccount('healthy-backup', {
+        models: { 'gemini-3.8-flash-high': { percentage: 80, resetTime: '' } },
+      }),
+    ]);
+
+    await expect(AutoSwitchService.findBestAccount('current')).resolves.toMatchObject({
+      id: 'healthy-backup',
+    });
+  });
+
+  it('backs off retries for the same target and account after a failed auto-switch', async () => {
+    const { CloudAccountRepo } = await import('@/modules/cloud-account/persistence/cloudHandler');
+    const { CloudAccountSettingsStore } =
+      await import('@/modules/cloud-account/persistence/cloud-account-settings-store');
+    const { AutoSwitchService } =
+      await import('@/modules/cloud-account/services/AutoSwitchService');
+
+    AutoSwitchService.resetFailureCooldowns();
+    const switchAccount = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Antigravity process operation: switched-identity-unconfirmed'))
+      .mockResolvedValue(undefined);
+    const onSwitched = vi.fn();
+    AutoSwitchService.configureEffects({ switchAccount, onSwitched });
+
+    const depleted = createAccount(
+      'depleted-current',
+      {
+        models: { 'gemini-3.8-flash-high': { percentage: 0, resetTime: '' } },
+      },
+      { is_active: true },
+    );
+    const backup = createAccount('healthy-backup', {
+      models: { 'gemini-3.8-flash-high': { percentage: 90, resetTime: '' } },
+    });
+
+    vi.mocked(CloudAccountSettingsStore.getSetting).mockImplementation((key: string) =>
+      key === 'auto_switch_enabled' ? true : {},
+    );
+    vi.mocked(CloudAccountSettingsStore.getActiveAccountIdForTarget).mockReturnValue(
+      'depleted-current',
+    );
+    vi.mocked(CloudAccountRepo.getAccounts).mockResolvedValue([depleted, backup]);
+
+    await expect(AutoSwitchService.checkAndSwitchIfNeeded('ide')).rejects.toThrow(
+      'switched-identity-unconfirmed',
+    );
+    expect(switchAccount).toHaveBeenCalledTimes(1);
+
+    // Immediate retry for the same target and account is skipped during cooldown.
+    await expect(AutoSwitchService.checkAndSwitchIfNeeded('ide')).resolves.toBe(false);
+    expect(switchAccount).toHaveBeenCalledTimes(1);
+
+    // A different target is not blocked by the failed 'ide' target cooldown.
+    await expect(AutoSwitchService.checkAndSwitchIfNeeded('classic')).resolves.toBe(true);
+    expect(switchAccount).toHaveBeenCalledTimes(2);
+    expect(onSwitched).toHaveBeenCalledWith('healthy-backup', 'healthy-backup@example.com', 'classic');
+
+    AutoSwitchService.resetFailureCooldowns();
+  });
 });

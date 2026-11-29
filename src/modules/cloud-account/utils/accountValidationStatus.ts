@@ -85,3 +85,44 @@ export function getCloudAccountBlockedStatusLabel(
   }
   return getValidationBlockedStatusLabel(account.status, account.status_reason, t);
 }
+
+interface AccountForAttentionCheck {
+  health?: AccountHealthForDisplay;
+  status?: 'active' | 'rate_limited' | 'expired';
+  status_reason?: string;
+}
+
+/**
+ * Returns true when an account requires user action (Google verification, OAuth re-auth,
+ * or service-disabled appeal/review) and should be isolated from the healthy account pool.
+ */
+export function isCloudAccountIsolatedForAttention(account: AccountForAttentionCheck): boolean {
+  if (getCloudAccountHealthBlockKind(account.health) !== null) {
+    return true;
+  }
+  if (account.status === 'expired') {
+    return true;
+  }
+  return (
+    account.status_reason === 'validation_required' ||
+    account.status_reason === 'service_disabled' ||
+    account.status_reason === 'oauth_reauth'
+  );
+}
+
+export function partitionCloudAccountsByHealth<T extends AccountForAttentionCheck>(
+  accounts: readonly T[],
+): { healthyAccounts: T[]; attentionAccounts: T[] } {
+  const healthyAccounts: T[] = [];
+  const attentionAccounts: T[] = [];
+
+  for (const account of accounts) {
+    if (isCloudAccountIsolatedForAttention(account)) {
+      attentionAccounts.push(account);
+    } else {
+      healthyAccounts.push(account);
+    }
+  }
+
+  return { healthyAccounts, attentionAccounts };
+}

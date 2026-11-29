@@ -27,8 +27,25 @@ type QuotaModelEntry = [string, NonNullable<CloudAccount['quota']>['models'][str
 
 const BooleanSettingSchema = z.boolean();
 const AUTO_SWITCH_DEPLETION_THRESHOLD_PERCENT = 5;
+const AUTO_SWITCH_FAILURE_COOLDOWN_MS = 5 * 60_000;
+
+interface FailedSwitchCooldown {
+  accountId: string;
+  failedAt: number;
+}
+
+function isCandidateHealthBlocked(account: CloudAccount): boolean {
+  return Boolean(
+    account.status_reason === 'validation_required' ||
+      account.status_reason === 'service_disabled' ||
+      account.health?.validation?.status === 'requires_action' ||
+      account.health?.service_disabled ||
+      account.health?.oauth?.refresh_blocked,
+  );
+}
 
 export class AutoSwitchService {
+  private static failedSwitchCooldowns = new Map<string, FailedSwitchCooldown>();
   private static effects = {
     switchAccount: (accountId: string, target?: AntigravityAppTarget) =>
       switchCloudAccountCore(accountId, target, { presentationReason: 'auto' }),
@@ -39,6 +56,9 @@ export class AutoSwitchService {
     onSwitched(accountId: string, email: string, target?: AntigravityAppTarget): void;
   }): void {
     this.effects = effects;
+  }
+  static resetFailureCooldowns(): void {
+    this.failedSwitchCooldowns.clear();
   }
   /**
    * Finds the best cloud account to switch to.
@@ -62,9 +82,15 @@ export class AutoSwitchService {
       if (isAccountOAuthRecoveryBlocked(acc.id)) {
         return false;
       }
-      if (acc.id === currentAccountId) return false;
-      if (acc.status !== 'active') return false; // Rate limited or expired accounts are skipped
-      if (!acc.quota) return false; // No quota data means risky
+      if (acc.id === currentAccountId) {
+        return false;
+      }
+      if (acc.status !== 'active' || isCandidateHealthBlocked(acc)) {
+        return false;
+      }
+      if (!acc.quota) {
+        return false; // No quota data means risky
+      }
 
       return !this.isAccountDepleted(acc);
     });
@@ -213,6 +239,21 @@ export class AutoSwitchService {
     const isDepleted = this.isAccountDepleted(currentAccount);
 
     if (isDepleted || currentAccount.status === 'rate_limited') {
+      const targetKey = appTarget ?? 'default';
+      const existingCooldown = this.failedSwitchCooldowns.get(targetKey);
+      if (existingCooldown) {
+        if (
+          existingCooldown.accountId === currentAccount.id &&
+          Date.now() - existingCooldown.failedAt < AUTO_SWITCH_FAILURE_COOLDOWN_MS
+        ) {
+          logger.warn(
+            `AutoSwitch: Skipping retry for target ${targetKey} during failure cooldown.`,
+          );
+          return false;
+        }
+        this.failedSwitchCooldowns.delete(targetKey);
+      }
+
       logger.info(
         `AutoSwitch: Current account ${currentAccount.email} is depleted or rate limited.`,
       );
@@ -222,7 +263,16 @@ export class AutoSwitchService {
         logger.info(`AutoSwitch: Switching to ${nextAccount.email}...`);
 
         // Perform the switch
-        await this.effects.switchAccount(nextAccount.id, appTarget);
+        try {
+          await this.effects.switchAccount(nextAccount.id, appTarget);
+          this.failedSwitchCooldowns.delete(targetKey);
+        } catch (error) {
+          this.failedSwitchCooldowns.set(targetKey, {
+            accountId: currentAccount.id,
+            failedAt: Date.now(),
+          });
+          throw error;
+        }
 
         // Show Desktop Notification to alert the user of the switch
         try {

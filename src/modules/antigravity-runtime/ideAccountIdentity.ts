@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { z } from 'zod';
@@ -9,8 +10,14 @@ import type { LaunchContext } from './types';
 
 const AuthSchema = z.object({ authResult: z.object({ hasValidAuth: z.boolean() }) });
 const UserSchema = z.object({ userStatus: z.object({ email: z.email() }) });
+const HubDaemonFileSchema = z.object({
+  pid: z.number().int().positive(),
+  httpPort: z.number().int().min(1).max(65535),
+  csrfToken: z.string().min(1),
+});
 const SERVICE = '/exa.language_server_pb.LanguageServerService/';
 const WINDOWS_AGENT_STARTUP_TIMEOUT_MS = 120_000;
+const MAX_HUB_DAEMON_FILE_BYTES = 16 * 1024;
 
 /** Loopback only: no proxy, redirects, response logging or unbounded provider bodies. */
 async function readHubStatus(
@@ -76,6 +83,37 @@ function argument(args: readonly string[], flag: string): string | null {
   return values.length === 1 && values[0] !== '' ? values[0] : null;
 }
 
+/**
+ * Newer `agy --hub` builds omit `--csrf_token` from argv and write it to
+ * `<geminiDir>/<appDataDir>/daemon/hub_<port>.json` beside `<geminiDir>/bin/agy`.
+ * Require exact PID and HTTP port match so stale daemon files are never trusted.
+ */
+function resolveHubCsrfToken(hub: ProcessInfo, port: number): string | null {
+  const cliToken = argument(hub.cmd, '--csrf_token');
+  if (cliToken) {
+    return cliToken;
+  }
+  if (!hub.exe) {
+    return null;
+  }
+  const pathOps = process.platform === 'win32' ? path.win32 : path.posix;
+  const geminiDir = pathOps.dirname(pathOps.dirname(hub.exe));
+  const daemonFile = pathOps.join(geminiDir, 'antigravity', 'daemon', `hub_${port}.json`);
+  try {
+    const stat = fs.statSync(daemonFile);
+    if (!stat.isFile() || stat.size > MAX_HUB_DAEMON_FILE_BYTES) {
+      return null;
+    }
+    const parsed = HubDaemonFileSchema.safeParse(JSON.parse(fs.readFileSync(daemonFile, 'utf8')));
+    if (!parsed.success || parsed.data.pid !== hub.pid || parsed.data.httpPort !== port) {
+      return null;
+    }
+    return parsed.data.csrfToken;
+  } catch {
+    return null;
+  }
+}
+
 function descendants(rows: ProcessInfo[], root: ProcessInfo): ProcessInfo[] {
   const owned = new Map([[root.pid, root]]);
   let changed: boolean;
@@ -131,8 +169,11 @@ export async function confirmIdeAccountIdentity(
         let confirmed = hubs.length > 0;
         for (const hub of hubs) {
           const portText = argument(hub.cmd, '--hub-port');
-          const csrf = argument(hub.cmd, '--csrf_token');
           const port = portText && /^\d+$/.test(portText) ? Number(portText) : 0;
+          const csrf =
+            Number.isInteger(port) && port >= 1 && port <= 65535
+              ? resolveHubCsrfToken(hub, port)
+              : null;
           if (!csrf || !Number.isInteger(port) || port < 1 || port > 65535) {
             confirmed = false;
             break;

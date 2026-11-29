@@ -1277,6 +1277,15 @@ const fr = {
     providerGroupings: 'Groupements de fournisseurs',
     addAccount: 'Ajouter un compte',
     checkQuota: 'Verifier le quota maintenant',
+    attention: {
+      title: 'Comptes isoles necessitant une action',
+      description:
+        'Ces comptes necessitent une verification ou une reconnexion et sont exclus du basculement automatique et du proxy tant que le probleme persiste.',
+      'check-all': 'Verifier les comptes',
+      recheck: 'Reverifier',
+      show: 'Afficher',
+      hide: 'Masquer',
+    },
     polling: 'Interrogation declenchee',
     globalQuota: 'Quota global',
     weeklyQuota: 'Quota hebdomadaire',
