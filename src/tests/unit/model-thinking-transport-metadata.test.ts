@@ -93,12 +93,17 @@ describe('provider thinking metadata boundary', () => {
     [1, 'low'],
     [2, 'medium'],
     [3, 'high'],
+    [100, 'high'],
     ['1', 'low'],
     ['2', 'medium'],
     ['3', 'high'],
+    ['100', 'high'],
     [' LOW ', 'low'],
     ['Medium', 'medium'],
     ['HIGH', 'high'],
+    ['xhigh', 'high'],
+    ['X_HIGH', 'high'],
+    ['x-high', 'high'],
   ] as const)(
     'normalizes provider thinkingLevel %j and persists only its canonical form',
     async (raw, expected) => {
@@ -122,7 +127,7 @@ describe('provider thinking metadata boundary', () => {
     },
   );
 
-  it.each([null, undefined])(
+  it.each([null, undefined, 0, '0', 'THINKING_LEVEL_UNSPECIFIED'])(
     'retains missing thinking metadata when the provider returns %j',
     async (raw) => {
       installModelResponse({

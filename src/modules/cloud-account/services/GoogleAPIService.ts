@@ -434,6 +434,9 @@ const ProviderThinkingLevelSchema = z
       return undefined;
     }
     switch (String(value).trim().toLowerCase()) {
+      case '0':
+      case 'thinking_level_unspecified':
+        return undefined;
       case '1':
       case 'low':
         return 'low';
@@ -442,6 +445,10 @@ const ProviderThinkingLevelSchema = z
         return 'medium';
       case '3':
       case 'high':
+      case '100':
+      case 'xhigh':
+      case 'x-high':
+      case 'x_high':
         return 'high';
       default:
         context.addIssue({ code: 'custom', message: 'Unsupported provider thinking level' });
@@ -601,6 +608,11 @@ function parseLoadProjectResponse(payload: unknown): LoadProjectResponse {
 function parseFetchModelsResponse(payload: unknown): FetchModelsResponse {
   const parsed = FetchModelsResponseSchema.safeParse(payload);
   if (!parsed.success) {
+    const issueSummary = parsed.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    logger.warn(`[GoogleAPIService] Malformed fetchAvailableModels payload (${issueSummary})`);
     throw new Error('Received malformed quota response from Google APIs');
   }
   return parsed.data;
